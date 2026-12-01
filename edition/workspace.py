@@ -11,7 +11,9 @@ CREATE TABLE IF NOT EXISTS takes (
     sample_rate INTEGER NOT NULL CHECK (sample_rate > 0),
     sample_bits INTEGER NOT NULL,
     frames INTEGER NOT NULL CHECK (frames > 0),
-    file_size INTEGER NOT NULL CHECK (file_size > 0)
+    file_size INTEGER NOT NULL CHECK (file_size > 0),
+    data_offset INTEGER,
+    data_size INTEGER
 );
 CREATE TABLE IF NOT EXISTS assets (
     take_id INTEGER PRIMARY KEY REFERENCES takes(id),
@@ -38,6 +40,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     id INTEGER PRIMARY KEY,
     item TEXT NOT NULL,
     closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1)),
+    mode TEXT NOT NULL DEFAULT 'normal' CHECK (mode IN ('normal', 'switch')),
     UNIQUE (id, item)
 );
 CREATE TABLE IF NOT EXISTS review_selections (
@@ -59,9 +62,21 @@ CREATE TABLE IF NOT EXISTS deliveries (
     last_byte INTEGER NOT NULL CHECK (last_byte >= first_byte),
     file_size INTEGER NOT NULL CHECK (file_size > last_byte),
     state TEXT NOT NULL CHECK (state IN ('accepted', 'complete', 'aborted')),
+    written_bytes INTEGER NOT NULL DEFAULT 0 CHECK (written_bytes >= 0),
+    boundary_bytes INTEGER NOT NULL DEFAULT 0 CHECK (boundary_bytes >= 0),
     FOREIGN KEY (review_id, lane) REFERENCES review_selections(review_id, lane)
 );
 CREATE INDEX IF NOT EXISTS active_deliveries ON deliveries(take_id) WHERE state = 'accepted';
+CREATE TABLE IF NOT EXISTS take_switches (
+    review_id INTEGER PRIMARY KEY REFERENCES reviews(id),
+    item TEXT NOT NULL,
+    original_revision_id INTEGER NOT NULL,
+    original_take_id INTEGER NOT NULL REFERENCES takes(id),
+    seen_revision_id INTEGER NOT NULL,
+    candidate_revision_id INTEGER NOT NULL,
+    candidate_take_id INTEGER NOT NULL REFERENCES takes(id),
+    FOREIGN KEY (review_id, item) REFERENCES reviews(id, item)
+);
 CREATE TABLE IF NOT EXISTS dispositions (
     take_id INTEGER PRIMARY KEY REFERENCES takes(id),
     state TEXT NOT NULL CHECK (state IN ('pending', 'reclaimed'))
@@ -88,6 +103,53 @@ def initialize_workspace(db: sqlite3.Connection) -> None:
     except BaseException:
         db.rollback()
         raise
+    _upgrade_columns(db)
+
+
+def _upgrade_columns(db: sqlite3.Connection) -> None:
+    """Add bookkeeping columns that a workspace created by an earlier version lacks."""
+    wanted = {
+        'takes': ('data_offset', 'data_size'),
+        'reviews': ('mode',),
+        'deliveries': ('written_bytes', 'boundary_bytes'),
+    }
+    with _transaction(db, 'BEGIN IMMEDIATE'):
+        for table, names in wanted.items():
+            existing = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
+            for name in names:
+                if name in existing:
+                    continue
+                if name == 'mode':
+                    db.execute("ALTER TABLE reviews ADD COLUMN mode TEXT NOT NULL DEFAULT 'normal'")
+                elif name in ('written_bytes', 'boundary_bytes'):
+                    db.execute(f'ALTER TABLE deliveries ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
+                else:
+                    db.execute(f'ALTER TABLE takes ADD COLUMN {name} INTEGER')
+        _backfill_take_layout(db)
+
+
+def _backfill_take_layout(db: sqlite3.Connection) -> None:
+    """Recover data-block positions for takes admitted before they were recorded."""
+    import struct
+
+    rows = db.execute(
+        'SELECT id, wav FROM assets AS a JOIN takes AS t ON t.id = a.take_id '
+        'WHERE t.data_offset IS NULL OR t.data_size IS NULL'
+    ).fetchall()
+    for row in rows:
+        content = row['wav']
+        cursor, payload = 12, None
+        while cursor + 8 <= len(content):
+            name, size = struct.unpack_from('<4sI', content, cursor)
+            start = cursor + 8
+            if name == b'data':
+                payload = (start, size)
+                break
+            cursor = start + size + size % 2
+        if payload is None:
+            continue
+        db.execute('UPDATE takes SET data_offset = ?, data_size = ? WHERE id = ?',
+                   (payload[0], payload[1], row['id']))
 
 
 @contextmanager

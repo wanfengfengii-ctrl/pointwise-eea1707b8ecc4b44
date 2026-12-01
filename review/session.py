@@ -28,6 +28,7 @@ class ReviewSession:
     item: str
     closed: bool
     selections: tuple[SessionSelection, ...]
+    mode: str = 'normal'
 
     def selection(self, lane: str) -> SessionSelection:
         for selection in self.selections:
@@ -35,25 +36,31 @@ class ReviewSession:
                 return selection
         raise ReviewUnavailable('对听单没有这个栏位')
 
+    @property
+    def is_switch(self) -> bool:
+        return self.mode == 'switch'
 
-def open_review(db: sqlite3.Connection, item: str) -> ReviewSession:
+
+def open_review(db: sqlite3.Connection, item: str, *, mode: str = 'normal') -> ReviewSession:
+    if mode not in ('normal', 'switch'):
+        raise ReviewUnavailable('对听单模式无效', status=400)
     with write_transaction(db):
         pair = get_current_layout(db, item)
         if pair.a is None or pair.b is None:
             raise ReviewUnavailable('条目尚未备齐甲乙两稿，无法开单', status=409)
-        review_id = db.execute('INSERT INTO reviews(item) VALUES (?)', (item,)).lastrowid
+        review_id = db.execute('INSERT INTO reviews(item, mode) VALUES (?, ?)', (item, mode)).lastrowid
         selections = (SessionSelection('A', pair.a), SessionSelection('B', pair.b))
         db.executemany(
             'INSERT INTO review_selections(review_id, item, lane, revision_id) VALUES (?, ?, ?, ?)',
             [(review_id, item, selection.lane, selection.revision.id) for selection in selections],
         )
-        session = ReviewSession(review_id, item, False, selections)
+        session = ReviewSession(review_id, item, False, selections, mode)
     return session
 
 
 def get_review(db: sqlite3.Connection, review_id: int) -> ReviewSession:
     with read_transaction(db):
-        row = db.execute('SELECT item, closed FROM reviews WHERE id = ?', (review_id,)).fetchone()
+        row = db.execute('SELECT item, closed, mode FROM reviews WHERE id = ?', (review_id,)).fetchone()
         if row is None:
             raise ReviewUnavailable('未找到该对听单')
         rows = db.execute(
@@ -68,7 +75,7 @@ def get_review(db: sqlite3.Connection, review_id: int) -> ReviewSession:
             selections.append(SessionSelection(selection['lane'], revision))
         if tuple(selection.lane for selection in selections) != LANES:
             raise RuntimeError('对听单的两栏记录不完整')
-        return ReviewSession(review_id, row['item'], bool(row['closed']), tuple(selections))
+        return ReviewSession(review_id, row['item'], bool(row['closed']), tuple(selections), row['mode'])
 
 
 def has_open_selection(db: sqlite3.Connection, take_id: int) -> bool:

@@ -12,6 +12,8 @@ class TakeRecord:
     pcm: PcmFormat
     frames: int
     file_size: int
+    data_offset: int | None
+    data_size: int | None
 
     @property
     def measure(self) -> PcmMeasure:
@@ -20,12 +22,14 @@ class TakeRecord:
 
 def insert_take(db: sqlite3.Connection, source: str, info: WavInfo) -> TakeRecord:
     result = db.execute(
-        '''INSERT INTO takes(source, channels, sample_rate, sample_bits, frames, file_size)
-           VALUES (?, ?, ?, ?, ?, ?)''',
+        '''INSERT INTO takes(source, channels, sample_rate, sample_bits, frames, file_size,
+                             data_offset, data_size)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
         (source, info.pcm.channels, info.pcm.sample_rate, info.pcm.sample_bits,
-         info.measure.frames, info.file_size),
+         info.measure.frames, info.file_size, info.data_offset, info.data_size),
     )
-    return TakeRecord(result.lastrowid, source, info.pcm, info.measure.frames, info.file_size)
+    return TakeRecord(result.lastrowid, source, info.pcm, info.measure.frames, info.file_size,
+                      info.data_offset, info.data_size)
 
 
 def get_take(db: sqlite3.Connection, take_id: int) -> TakeRecord | None:
@@ -33,4 +37,5 @@ def get_take(db: sqlite3.Connection, take_id: int) -> TakeRecord | None:
     if row is None:
         return None
     pcm = PcmFormat(row['channels'], row['sample_rate'], row['sample_bits'])
-    return TakeRecord(row['id'], row['source'], pcm, row['frames'], row['file_size'])
+    return TakeRecord(row['id'], row['source'], pcm, row['frames'], row['file_size'],
+                      row['data_offset'], row['data_size'])

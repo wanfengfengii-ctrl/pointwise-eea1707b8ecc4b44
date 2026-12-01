@@ -29,7 +29,14 @@ def prepare_response(span: ByteSpan) -> MediaResponse:
 
 
 def write_response(handler: BaseHTTPRequestHandler, response: MediaResponse, chunks: Iterable[bytes],
-                   *, before_body: Callable[[], None] | None = None) -> int:
+                   *, before_body: Callable[[], None] | None = None,
+                   on_chunk_start: Callable[[int, int], None] | None = None,
+                   on_chunk_written: Callable[[int], None] | None = None) -> int:
+    """Write a response, letting the caller track each body chunk.
+
+    on_chunk_start runs right before the bytes reach the client, so an attempted but
+    failed write still counts as an uncertain boundary.
+    """
     handler.send_response(response.status)
     for name, value in response.headers:
         handler.send_header(name, value)
@@ -41,9 +48,13 @@ def write_response(handler: BaseHTTPRequestHandler, response: MediaResponse, chu
     for chunk in chunks:
         if written + len(chunk) > response.span.length:
             raise OSError('录音资产超过已承诺的响应长度')
+        if on_chunk_start is not None:
+            on_chunk_start(written, len(chunk))
         if handler.wfile.write(chunk) != len(chunk):
             raise OSError('录音正文未能完整写出')
         written += len(chunk)
+        if on_chunk_written is not None:
+            on_chunk_written(written)
     if written != response.span.length:
         raise OSError('录音资产短于已承诺的响应长度')
     handler.wfile.flush()

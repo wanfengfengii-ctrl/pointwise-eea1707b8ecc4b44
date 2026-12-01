@@ -7,14 +7,17 @@ from urllib.parse import urlencode, urlsplit
 
 from edition.layout import list_items
 from edition.workspace import initialize_workspace, open_workspace, read_transaction
+from media.conflict import DeliveryConflict
 from media.delivery import Delivery
 from media.ranges import InvalidRange
 from media.read import serve_read
 from media.resolve import MediaUnavailable
 from review.close import close_review
-from review.forms import InvalidReviewForm, parse_review_id, read_close_form, read_open_request
+from review.forms import (InvalidReviewForm, parse_review_id, read_close_form, read_open_request,
+                          read_switch_form)
 from review.page import render_index, render_review, render_review_unavailable
 from review.session import ReviewUnavailable, get_review, open_review
+from review.switch import FormatMismatch, SwitchUnavailable, get_switch, switch_b_lane
 
 
 def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], None] | None = None):
@@ -49,7 +52,7 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
         def _review(self, db, query: str) -> None:
             request = read_open_request(query)
             if request.item is not None:
-                review = open_review(db, request.item)
+                review = open_review(db, request.item, mode=request.mode)
                 location = '/review?' + urlencode({'review': review.id})
                 self._send(303, extra=(('Location', location),))
                 return
@@ -69,6 +72,39 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
             range_header = ','.join(values) if values else None
             serve_read(db, self, review_id, parts[3], range_header, before_body=before_body)
 
+        def _read_form(self, *, expected: str, limit: int) -> bytes:
+            target = self._route()
+            if target.path != expected or target.query:
+                raise MediaUnavailable('没有该工作区地址', 404)
+            if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
+                raise InvalidReviewForm('需要网页表单提交')
+            length = self.headers.get('Content-Length', '')
+            if not length.isascii() or not length.isdecimal() or len(length) > 4:
+                raise InvalidReviewForm('表单长度无效')
+            size = int(length)
+            if size > limit:
+                raise InvalidReviewForm('表单长度无效')
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise InvalidReviewForm('表单不完整')
+            return body
+
+        def _switch(self, db, body: bytes) -> None:
+            request = read_switch_form(body)
+            try:
+                result = switch_b_lane(db, request.review_id, request.seen_b, request.candidate_b)
+            except (SwitchUnavailable, FormatMismatch, DeliveryConflict) as error:
+                with read_transaction(db):
+                    try:
+                        page = render_review(db, get_review(db, request.review_id), notice=str(error))
+                    except ReviewUnavailable:
+                        page = render_review_unavailable(str(error))
+                self._send(error.status, page, (('X-Switch-Outcome', _outcome(error)),))
+                return
+            with read_transaction(db):
+                page = render_review(db, get_review(db, result.review_id))
+            self._send(200, page, (('X-Switch-Outcome', 'allowed'),))
+
         def _get(self) -> None:
             target = self._route()
             with closing(open_workspace(workspace)) as db:
@@ -83,25 +119,18 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
 
         def _post(self) -> None:
             target = self._route()
-            if target.path != '/review/close' or target.query:
-                self._error(404, '没有该工作区地址')
-                return
-            if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
-                raise InvalidReviewForm('需要网页的结束表单')
-            length = self.headers.get('Content-Length', '')
-            if not length.isascii() or not length.isdecimal() or len(length) > 4:
-                raise InvalidReviewForm('结束表单长度无效')
-            size = int(length)
-            if size > 1024:
-                raise InvalidReviewForm('结束表单长度无效')
-            body = self.rfile.read(size)
-            if len(body) != size:
-                raise InvalidReviewForm('结束表单不完整')
-            review_id = read_close_form(body)
             with closing(open_workspace(workspace)) as db:
-                result = close_review(db, review_id)
-                page = render_review(db, result.review)
-            self._send(200, page)
+                if target.path == '/review/close':
+                    body = self._read_form(expected=target.path, limit=1024)
+                    review_id = read_close_form(body)
+                    result = close_review(db, review_id)
+                    page = render_review(db, result.review)
+                    self._send(200, page)
+                elif target.path == '/review/switch':
+                    body = self._read_form(expected=target.path, limit=2048)
+                    self._switch(db, body)
+                else:
+                    self._error(404, '没有该工作区地址')
 
         def _dispatch(self, handle) -> None:
             try:
@@ -109,8 +138,10 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
                     handle()
                 except InvalidReviewForm as error:
                     self._error(400, str(error))
-                except (ReviewUnavailable, MediaUnavailable) as error:
+                except (ReviewUnavailable, MediaUnavailable, SwitchUnavailable) as error:
                     self._error(error.status, str(error))
+                except (FormatMismatch, DeliveryConflict) as error:
+                    self._send(error.status, render_review_unavailable(str(error)))
                 except InvalidRange as error:
                     self._error(416, str(error), (('Content-Range', f'bytes */{error.total}'),
                                                   ('Accept-Ranges', 'bytes')))
@@ -129,11 +160,22 @@ def make_handler(workspace: str | Path, *, before_body: Callable[[Delivery], Non
     return StudioHandler
 
 
+def _outcome(error) -> str:
+    if isinstance(error, DeliveryConflict):
+        return error.reason.value
+    if isinstance(error, FormatMismatch):
+        return 'format-mismatch'
+    return 'eligibility-changed'
+
+
 def serve(workspace: str | Path, host: str = '127.0.0.1', port: int = 8000,
           *, before_body: Callable[[Delivery], None] | None = None) -> ThreadingHTTPServer:
     with closing(open_workspace(workspace)) as db:
         initialize_workspace(db)
-    return ThreadingHTTPServer((host, port), make_handler(workspace, before_body=before_body))
+    server = ThreadingHTTPServer((host, port), make_handler(workspace, before_body=before_body))
+    server.request_queue_size = 64
+    server.daemon_threads = True
+    return server
 
 
 def main(argv: list[str] | None = None) -> int:

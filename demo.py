@@ -28,6 +28,7 @@ class HttpResult:
 class LaneView:
     revision: str
     take_id: int
+    revision_id: int = 0
     player: str | None = None
     duration: str = ''
 
@@ -37,6 +38,7 @@ class ReviewPage:
     location: str
     id: int | None = None
     state: str | None = None
+    mode: str = 'normal'
     lanes: dict[str, LaneView] = field(default_factory=dict)
     close_action: str | None = None
     close_fields: dict[str, str] = field(default_factory=dict)
@@ -55,16 +57,19 @@ class SheetParser(HTMLParser):
         if tag == 'main' and 'data-review' in attrs:
             self.page.id = int(attrs['data-review'])
             self.page.state = attrs['data-state']
+            self.page.mode = attrs.get('data-mode', 'normal')
         elif tag == 'article' and 'data-lane' in attrs:
-            self.lane = LaneView(attrs['data-revision'], int(attrs['data-take']))
+            self.lane = LaneView(attrs['data-revision'], int(attrs['data-take']),
+                                 int(attrs.get('data-revision-id', '0')))
             self.page.lanes[attrs['data-lane']] = self.lane
         elif tag == 'audio' and self.lane is not None:
             self.lane.player = attrs.get('src')
         elif tag == 'time' and self.lane is not None:
             self.in_time = True
         elif tag == 'form' and attrs.get('method', '').lower() == 'post':
-            self.in_close = True
-            self.page.close_action = attrs.get('action')
+            self.in_close = attrs.get('action') == '/review/close'
+            if self.in_close:
+                self.page.close_action = attrs.get('action')
         elif tag == 'input' and self.in_close and attrs.get('type') == 'hidden':
             self.page.close_fields[attrs['name']] = attrs['value']
 
@@ -122,6 +127,12 @@ class RoomClient:
         response = self.request('/review?' + urlencode({'item': item}))
         if response.status != 303 or not response.headers.get('Location'):
             raise RuntimeError(f'开单失败，HTTP {response.status}')
+        return self.page(response.headers['Location'])
+
+    def open_switch(self, item: str) -> ReviewPage:
+        response = self.request('/review?' + urlencode({'item': item, 'mode': 'switch'}))
+        if response.status != 303 or not response.headers.get('Location'):
+            raise RuntimeError(f'开可接替单失败，HTTP {response.status}')
         return self.page(response.headers['Location'])
 
     def finish(self, page: ReviewPage) -> ReviewPage:

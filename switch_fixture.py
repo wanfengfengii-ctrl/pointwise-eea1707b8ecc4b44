@@ -150,9 +150,80 @@ def check_v1(workspace):
     return actual
 
 
+def seed_switch_sheet(db):
+    """Publish A1 and B1, then B2, then make B1 the layout again so a switch sheet starts on B1."""
+    seed_pair(db)
+    candidate = publish_candidate(db)
+    first_b = db.execute(
+        "SELECT id FROM revisions WHERE item = ? AND lane = 'B' ORDER BY number LIMIT 1",
+        (ITEM,),
+    ).fetchone()[0]
+    from edition.layout import set_current_revision
+    from edition.revisions import get_revision
+    set_current_revision(db, get_revision(db, first_b))
+    return candidate, first_b
+
+
+def submit_switch(room, page, seen_b, candidate_b):
+    return room.request('/review/switch', method='POST', fields={
+        'review': str(page.id), 'seen_b': str(seen_b), 'candidate_b': str(candidate_b)})
+
+
+def check_switch(workspace):
+    """The SWITCH.md work-through: pending, abort-and-retry, and written conflicts."""
+    with closing(open_workspace(workspace)) as db:
+        initialize_workspace(db)
+        candidate, original_revision_id = seed_switch_sheet(db)
+        holds = {"changed": Hold(drop=True), "shared": Hold()}
+        with running_fixture(workspace, holds) as room:
+            first = room.open_switch(ITEM)
+            second = room.open_switch(ITEM)
+            paths = [first.lanes["B"].player, second.lanes["B"].player]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(read_range, room, paths[0], CHANGED, "changed")
+                same = pool.submit(read_range, room, paths[0], SHARED, "shared")
+                try:
+                    for hold in holds.values():
+                        if not hold.reached.wait(4):
+                            raise RuntimeError("取段没有到达正文前的暂停点")
+                    blocked_initial = submit_switch(room, first, original_revision_id, candidate.id)
+                    unrelated = read_range(room, paths[1], CHANGED)
+                finally:
+                    for hold in holds.values():
+                        hold.release.set()
+                paused = [pending.result(timeout=10), same.result(timeout=10)]
+            # The differing response aborted before the body: the retry may switch.
+            retried = submit_switch(room, first, original_revision_id, candidate.id)
+            old_address = read_range(room, paths[0], CHANGED)
+            new_address = read_range(room, paths[0], SHARED)
+        with running_fixture(workspace, {}) as room:
+            pass
+    actual = {
+        "paused": paused,
+        "blocked_initial": blocked_initial.status,
+        "unrelated": unrelated,
+        "retried": retried.status,
+        "old_address": old_address,
+        "new_address": new_address,
+    }
+    expected = {
+        "paused": [(206, "bytes 46-47/48", ""), (206, "bytes 44-45/48", "0100")],
+        "blocked_initial": 409,
+        "unrelated": (206, "bytes 46-47/48", "0200"),
+        "retried": 200,
+        "old_address": (206, "bytes 46-47/48", "0300"),
+        "new_address": (206, "bytes 44-45/48", "0100"),
+    }
+    if actual != expected:
+        raise RuntimeError(f"接替样例与预期不符。预期 {expected!r}，实收 {actual!r}")
+    return actual
+
+
 def main():
     with TemporaryDirectory() as scratch:
-        observed = check_v1(Path(scratch) / "studio.sqlite")
+        root = Path(scratch)
+        observed = {"v1": check_v1(root / "v1.sqlite"),
+                    "switch": check_switch(root / "switch.sqlite")}
     print("POINTWISE_FIXTURE " + json.dumps(observed, ensure_ascii=False, sort_keys=True))
     return 0
 
